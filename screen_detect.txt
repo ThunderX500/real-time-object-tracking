@@ -1,0 +1,157 @@
+import pathlib
+temp = pathlib.PosixPath
+pathlib.PosixPath = pathlib.WindowsPath
+
+import time
+import cv2
+import numpy as np
+import serial
+import torch
+import win32api
+from mss import mss
+
+# ===== PATHS =====
+YOLO_PATH = "yolov5-master/yolov5-master"
+MODEL_PATH = "best.pt"
+
+# ===== SERIAL =====
+arduino = serial.Serial("COM3", 115200, timeout=0.1)
+time.sleep(2)
+
+# ===== LOAD MODEL =====
+model = torch.hub.load(
+    YOLO_PATH,
+    "custom",
+    path=MODEL_PATH,
+    source="local",
+    force_reload=True
+)
+
+model.conf = 0.40
+model.iou = 0.45
+model.max_det = 10
+
+# ===== HELPERS =====
+def send_coordinates(code: str):
+    arduino.write(code.encode())
+
+def calculate_distance_code(x: int, y: int) -> str:
+    if x < 0:
+        x *= -1
+        x_d = "n"
+    else:
+        x_d = "p"
+
+    if y < 0:
+        y *= -1
+        y_d = "n"
+    else:
+        y_d = "p"
+
+    x_v = int(x / 5)
+    y_v = int(y / 5)
+
+    code = f"{x_d},{x_v},{y_d},{y_v}*"
+    return code
+
+# ===== SCREEN CAPTURE =====
+sct = mss()
+
+monitor = {
+    "top": 220,
+    "left": 640,
+    "width": 640,
+    "height": 640
+}
+
+# ===== FPS =====
+prev_time = 0.0
+fps = 0.0
+
+cv2.namedWindow("YOLO Circle Tracking Demo", cv2.WINDOW_NORMAL)
+
+while True:
+    screenshot = np.array(sct.grab(monitor))
+    frame = cv2.cvtColor(screenshot, cv2.COLOR_BGRA2BGR)
+
+    results = model(frame, size=640)
+    df = results.pandas().xyxy[0]
+
+    screen_center = (monitor["width"] // 2, monitor["height"] // 2)
+    cv2.circle(frame, screen_center, 4, (0, 0, 255), -1)
+
+    try:
+        best_distance = float("inf")
+        best_target = None
+        best_box = None
+        best_conf = None
+
+        for i in range(len(df)):
+            xmin = int(df.iloc[i, 0])
+            ymin = int(df.iloc[i, 1])
+            xmax = int(df.iloc[i, 2])
+            ymax = int(df.iloc[i, 3])
+            conf = float(df.iloc[i, 4])
+
+            cx = int(xmin + (xmax - xmin) / 2)
+            cy = int(ymin + (ymax - ymin) / 2)
+
+            dist = ((cx - screen_center[0]) ** 2 + (cy - screen_center[1]) ** 2) ** 0.5
+
+            if dist < best_distance:
+                best_distance = dist
+                best_target = (cx, cy)
+                best_box = (xmin, ymin, xmax, ymax)
+                best_conf = conf
+
+        if best_target is not None:
+            xmin, ymin, xmax, ymax = best_box
+            cx, cy = best_target
+
+            cv2.rectangle(frame, (xmin, ymin), (xmax, ymax), (0, 255, 0), 2)
+            cv2.circle(frame, (cx, cy), 4, (0, 255, 0), -1)
+            cv2.line(frame, screen_center, best_target, (255, 255, 0), 1)
+
+            cv2.putText(
+                frame,
+                f"{best_conf:.2f}",
+                (xmin, max(ymin - 10, 20)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (0, 255, 0),
+                2
+            )
+
+            dx = cx - screen_center[0]
+            dy = cy - screen_center[1]
+
+            # hold RIGHT CLICK to send movement
+            if win32api.GetAsyncKeyState(0x02):
+                code = calculate_distance_code(int(dx), int(dy))
+                send_coordinates(code)
+
+    except Exception:
+        pass
+
+    current_time = time.time()
+    new_fps = 1 / (current_time - prev_time) if prev_time != 0 else 0
+    prev_time = current_time
+    fps = 0.9 * fps + 0.1 * new_fps
+
+    cv2.putText(
+        frame,
+        f"FPS: {int(fps)}",
+        (10, 30),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1,
+        (0, 255, 0),
+        2
+    )
+
+    cv2.imshow("YOLO Circle Tracking Demo", frame)
+
+    if cv2.waitKey(1) == ord("q"):
+        break
+
+arduino.close()
+cv2.destroyAllWindows()
